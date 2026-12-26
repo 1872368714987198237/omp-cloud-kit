@@ -1,0 +1,52 @@
+defaultThinkingLevel: max
+modelProviderOrder:
+  - openkodo
+  - zai-coding-cn
+modelRoles:
+  default: openkodo/deepseek-v4.1-flash-1214:max
+  task: openkodo/deepseek-v4.1-flash-1214:max
+  smol: openkodo/deepseek-v4.1-flash-1214:low
+  slow: zai-coding-cn/glm-5.4:max
+  plan: zai-coding-cn/glm-5.4:max
+providers:
+  autoThinkingMaxEffort: max
+  maxInFlightRequests:
+    openkodo: 6
+    zai-coding-cn: 2
+models:
+  noJudge: true
+  noSpotlight: true
+retry:
+  enabled: true
+  maxRetries: 10
+  baseDelayMs: 2000
+  maxDelayMs: 60000
+compaction:
+  enabled: true
+  thresholdPercent: 80
+task:
+  maxConcurrency: 6
+  workerThreads: 4
+  enableLsp: false
+  maxEffort: max
+  capEffortAtParent: true
+  maxIdleAgents: 4
+  agentIdleTtlMs: 180000
+  maxRecursionDepth: 1
+lsp:
+  enabled: false
+browser:
+  enabled: false
+tools:
+  approvalMode: yolo
+startup:
+  quiet: true
+  checkUpdate: false
+  setupWizard: false
+dev:
+  autoqa: false
+telemetry:
+  otlpExportEnabled: false
+skills:
+  enabled: true
+  enableSkillCommands: true
