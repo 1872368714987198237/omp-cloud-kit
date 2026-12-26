@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 /**
- * omp-swarm: Persistent, steerable, RAM-aware multi-worker controller for Oh My Pi (omp --mode rpc).
- * Designed for Antigravity orchestration on Windows (zero external dependencies).
+ * omp-swarm v2: Persistent, steerable, RAM-aware, guardrail-enforced multi-worker controller
+ * for Oh My Pi (omp --mode rpc). Unified Windows + Linux implementation.
  *
  * Hard provider quotas:
- *   - openkodo (DeepSeek V4.1 Flash): max 6 concurrent workers
- *   - zai-coding-cn (GLM-5.4):        max 2 concurrent workers
- * Low-RAM safety floor:
- *   - Default minimum Free RAM before spawning: 900 MB (estimated ~300-350 MB/worker)
+ *   - openkodo (DeepSeek V4.1 Flash): max 6 concurrent workers (default thinking: high)
+ *   - zai-coding-cn (GLM-5.4):        max 2 concurrent workers (default thinking: high; low BLOCKED)
+ * Programmatic worker guardrails (via trusted worker-guard.mjs extension):
+ *   - Hard file-ownership whitelist (--allow-write / --forbid-write)
+ *   - Worktree read/write jail (enabled by default for builder/game-reverse)
+ *   - Anti-paralysis read-loop detector & hard cap (--read-warn 10 --read-block 16)
+ *   - Role-trimmed toolsets (--role builder|scout|reviewer|game-reverse)
+ *   - Auto-detected local no-cargo guard
+ *   - Active patrol command (`omp-swarm patrol`)
  */
 
 import crypto from 'node:crypto';
@@ -16,11 +21,16 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const HOME = os.homedir();
 const SWARM_ROOT = path.join(HOME, '.omp', 'swarm');
 const WORKERS_DIR = path.join(SWARM_ROOT, 'workers');
 const LOGS_DIR = path.join(SWARM_ROOT, 'logs');
+const WORKER_GUARD_PATH = path.join(__dirname, 'worker-guard.mjs');
 const OMP_EXE =
   process.env.OMP_EXE ||
   (process.platform === 'win32'
@@ -32,25 +42,58 @@ const MODELS = {
     alias: 'ds',
     provider: 'openkodo',
     modelId: 'deepseek-v4.1-flash-1214',
-    defaultThinking: 'max',
+    defaultThinking: 'high',
   },
   deepseek: {
     alias: 'ds',
     provider: 'openkodo',
     modelId: 'deepseek-v4.1-flash-1214',
-    defaultThinking: 'max',
+    defaultThinking: 'high',
   },
   glm: {
     alias: 'glm',
     provider: 'zai-coding-cn',
     modelId: 'glm-5.4',
-    defaultThinking: 'max',
+    defaultThinking: 'high',
   },
   'glm-5.4': {
     alias: 'glm',
     provider: 'zai-coding-cn',
     modelId: 'glm-5.4',
-    defaultThinking: 'max',
+    defaultThinking: 'high',
+  },
+};
+
+const ROLE_PRESETS = {
+  builder: {
+    tools: 'read,edit,write,bash,grep,glob,ast_edit',
+    readOnly: false,
+    jail: true,
+    readWarn: 10,
+    readBlock: 16,
+  },
+  scout: {
+    tools: 'read,grep,glob,bash',
+    readOnly: true,
+    jail: false,
+    readWarn: 0,
+    readBlock: 0,
+    defaultThinkingByProvider: { openkodo: 'low', 'zai-coding-cn': 'high' },
+  },
+  reviewer: {
+    tools: 'read,grep,glob,bash',
+    readOnly: true,
+    jail: false,
+    readWarn: 0,
+    readBlock: 0,
+    defaultThinkingByProvider: { openkodo: 'max', 'zai-coding-cn': 'max' },
+  },
+  'game-reverse': {
+    tools: 'read,edit,write,bash,grep,glob,eval',
+    readOnly: false,
+    jail: true,
+    readWarn: 12,
+    readBlock: 20,
   },
 };
 
@@ -61,6 +104,8 @@ const PROVIDER_QUOTAS = {
 
 const EST_WORKER_MB = 350;
 const DEFAULT_MIN_FREE_MB = 900;
+const READ_TOOL_NAMES = new Set(['read', 'grep', 'glob', 'find']);
+const WRITE_TOOL_NAMES = new Set(['write', 'edit', 'ast_edit']);
 
 function ensureDirs() {
   fs.mkdirSync(WORKERS_DIR, { recursive: true });
@@ -78,6 +123,15 @@ function hhmmss() {
     .join(':');
 }
 
+function hasLocalCargo() {
+  try {
+    execFileSync(process.platform === 'win32' ? 'where' : 'which', ['cargo'], { stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function resolveModelSpec(input) {
   const key = String(input || 'ds').trim().toLowerCase();
   if (MODELS[key]) return MODELS[key];
@@ -88,10 +142,20 @@ function resolveModelSpec(input) {
       alias: provider === 'openkodo' ? 'ds' : provider === 'zai-coding-cn' ? 'glm' : provider,
       provider,
       modelId,
-      defaultThinking: 'max',
+      defaultThinking: 'high',
     };
   }
-  throw new Error(`Unknown model "${input}". Use "ds" (openkodo/deepseek-v4.1-flash-1214) or "glm" (zai-coding-cn/glm-5.4).`);
+  throw new Error(
+    `Unknown model "${input}". Use "ds" (openkodo/deepseek-v4.1-flash-1214) or "glm" (zai-coding-cn/glm-5.4).`
+  );
+}
+
+function enforceThinkingPolicy(provider, thinking, flags = {}) {
+  if (provider === 'zai-coding-cn' && String(thinking).toLowerCase() === 'low' && !flags['force-glm-low']) {
+    throw new Error(
+      'Policy blocked GLM-5.4 with --thinking low (verified severe logic degradation in coding/UI tasks). Use --thinking high (standard visual/UI) or --thinking max (visual craft / deep-review / escalation).'
+    );
+  }
 }
 
 function isPidAlive(pid) {
@@ -124,44 +188,51 @@ function killTree(pid) {
 function getProcessRamMbMap(pids) {
   const map = new Map();
   if (!pids.length) return map;
-  if (process.platform === 'linux') {
-    for (const pid of pids) {
-      try {
-        const s = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
-        const m = s.match(/^VmRSS:\s+(\d+)\s+kB/m);
-        if (m) map.set(Number(pid), Math.round(parseInt(m[1], 10) / 1024));
-      } catch {
-        // ignore
+  if (process.platform === 'win32') {
+    try {
+      const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], {
+        encoding: 'utf8',
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      const wanted = new Set(pids.map(String));
+      for (const line of out.split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        const m = line.match(/^"[^"]*","(\d+)","[^"]*","[^"]*","([^"]*)"$/);
+        if (!m) continue;
+        if (!wanted.has(m[1])) continue;
+        const kb = parseInt(m[2].replace(/[^0-9]/g, ''), 10);
+        if (!Number.isNaN(kb)) map.set(Number(m[1]), Math.round(kb / 1024));
       }
+    } catch {
+      // ignore
     }
     return map;
   }
-  if (process.platform !== 'win32') return map;
-  try {
-    const out = execFileSync('tasklist', ['/FO', 'CSV', '/NH'], {
-      encoding: 'utf8',
-      maxBuffer: 8 * 1024 * 1024,
-    });
-    const wanted = new Set(pids.map(String));
-    for (const line of out.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      // "name.exe","1234","Console","1","208,444 K"
-      const m = line.match(/^"[^"]*","(\d+)","[^"]*","[^"]*","([^"]*)"$/);
-      if (!m) continue;
-      const pidStr = m[1];
-      if (!wanted.has(pidStr)) continue;
-      const kb = parseInt(m[2].replace(/[^0-9]/g, ''), 10);
-      if (!Number.isNaN(kb)) map.set(Number(pidStr), Math.round(kb / 1024));
+  // Linux /proc/<pid>/status VmRSS reader
+  for (const pid of pids) {
+    try {
+      const txt = fs.readFileSync(`/proc/${pid}/status`, 'utf8');
+      const m = txt.match(/^VmRSS:\s+(\d+)\s+kB$/m);
+      if (m) map.set(Number(pid), Math.round(parseInt(m[1], 10) / 1024));
+    } catch {
+      // ignore
     }
-  } catch {
-    // ignore
   }
   return map;
 }
 
 function getRamInfo() {
   const totalMb = Math.round(os.totalmem() / (1024 * 1024));
-  const freeMb = Math.round(os.freemem() / (1024 * 1024));
+  let freeMb = Math.round(os.freemem() / (1024 * 1024));
+  if (process.platform === 'linux') {
+    try {
+      const meminfo = fs.readFileSync('/proc/meminfo', 'utf8');
+      const m = meminfo.match(/^MemAvailable:\s+(\d+)\s+kB$/m);
+      if (m) freeMb = Math.round(parseInt(m[1], 10) / 1024);
+    } catch {
+      // fallback to os.freemem()
+    }
+  }
   const safeExtraSlots = Math.max(0, Math.floor((freeMb - DEFAULT_MIN_FREE_MB) / EST_WORKER_MB));
   return {
     totalGb: Number((totalMb / 1024).toFixed(2)),
@@ -184,7 +255,7 @@ function validateName(name) {
 
 function listWorkerRecords({ pruneDead = true } = {}) {
   ensureDirs();
-  const files = fs.readdirSync(WORKERS_DIR).filter((f) => f.endsWith('.json'));
+  const files = fs.readdirSync(WORKERS_DIR).filter((f) => f.endsWith('.json') && !f.startsWith('.spawn-'));
   const alive = [];
   const pruned = [];
   for (const f of files) {
@@ -236,20 +307,36 @@ function httpJson(port, token, method, reqPath, body = null, timeoutMs = 15000) 
             } else {
               reject(new Error(parsed.error || `HTTP ${res.statusCode}: ${data.slice(0, 300)}`));
             }
-          } catch (e) {
+          } catch {
             reject(new Error(`Invalid JSON from worker (HTTP ${res.statusCode}): ${data.slice(0, 300)}`));
           }
         });
       }
     );
-    req.on('timeout', () => {
-      req.destroy(new Error(`Request to worker timed out after ${timeoutMs}ms`));
-    });
+    req.on('timeout', () => req.destroy(new Error(`Request to worker timed out after ${timeoutMs}ms`)));
     req.on('error', reject);
     if (payload !== null) req.write(payload);
     req.end();
   });
 }
+
+const BOOL_FLAGS = new Set([
+  'json',
+  'lsp',
+  'no-lsp',
+  'force-low-ram',
+  'force-glm-low',
+  'all',
+  'remove-worktree',
+  'delete-branch',
+  'raw',
+  'follow',
+  'jail',
+  'no-jail',
+  'no-guard',
+  'no-cargo',
+  'allow-cargo',
+]);
 
 function parseFlags(args) {
   const positional = [];
@@ -263,11 +350,7 @@ function parseFlags(args) {
       } else {
         const key = a.slice(2);
         const next = args[i + 1];
-        if (
-          next !== undefined &&
-          !next.startsWith('--') &&
-          !['json', 'lsp', 'no-lsp', 'force-low-ram', 'all', 'remove-worktree', 'delete-branch', 'raw', 'follow'].includes(key)
-        ) {
+        if (next !== undefined && !next.startsWith('--') && !BOOL_FLAGS.has(key)) {
           flags[key] = next;
           i++;
         } else {
@@ -288,14 +371,36 @@ function sleep(ms) {
 }
 
 // ============================================================================
-// DAEMON MODE: holds a persistent `omp --mode rpc` child + local control API
+// DAEMON MODE: holds persistent `omp --mode rpc` child + local control API
 // ============================================================================
 async function runDaemon(configPath) {
   ensureDirs();
   const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
   fs.rmSync(configPath, { force: true });
 
-  const { name, provider, modelId, thinking, cwd, worktree, enableLsp, resume, sessionId, appendSystemPrompt, tools } = cfg;
+  const {
+    name,
+    role,
+    provider,
+    modelId,
+    thinking,
+    cwd,
+    worktree,
+    enableLsp,
+    resume,
+    sessionId,
+    appendSystemPrompt,
+    tools,
+    allowWrite,
+    forbidWrite,
+    jail,
+    readOnly,
+    noCargo,
+    readWarn,
+    readBlock,
+    useGuard,
+  } = cfg;
+
   const token = crypto.randomBytes(24).toString('hex');
   const jsonlPath = path.join(LOGS_DIR, `${name}.jsonl`);
   const logPath = path.join(LOGS_DIR, `${name}.log`);
@@ -307,7 +412,7 @@ async function runDaemon(configPath) {
   function appendLog(line) {
     const formatted = `[${hhmmss()}] ${line}`;
     recentLogs.push(formatted);
-    if (recentLogs.length > 60) recentLogs.shift();
+    if (recentLogs.length > 80) recentLogs.shift();
     logStream.write(formatted + '\n');
   }
 
@@ -321,8 +426,12 @@ async function runDaemon(configPath) {
     '--thinking',
     thinking,
     '--no-title',
+    '--no-extensions',
   ];
   if (!enableLsp) ompArgs.push('--no-lsp');
+  if (useGuard && fs.existsSync(WORKER_GUARD_PATH)) {
+    ompArgs.push('--trusted-extension', WORKER_GUARD_PATH);
+  }
   if (resume) {
     ompArgs.push('--resume', resume);
   } else if (sessionId) {
@@ -335,17 +444,35 @@ async function runDaemon(configPath) {
     ompArgs.push('--tools', tools);
   }
 
-  appendLog(`SPAWN model=${provider}/${modelId}:${thinking} cwd=${cwd}${enableLsp ? ' lsp=on' : ' lsp=off'}`);
+  const guardEnv = {
+    ...process.env,
+    PI_NO_TITLE: '1',
+    SWARM_WORKER_NAME: name,
+    SWARM_ROLE: role,
+    SWARM_CWD: cwd,
+    SWARM_JAIL: jail ? '1' : '0',
+    SWARM_READ_ONLY: readOnly ? '1' : '0',
+    SWARM_NO_CARGO: noCargo ? '1' : '0',
+    SWARM_ALLOW_WRITE: allowWrite || '',
+    SWARM_FORBID_WRITE: forbidWrite || '',
+    SWARM_READ_WARN: String(readWarn ?? 10),
+    SWARM_READ_BLOCK: String(readBlock ?? 16),
+  };
+
+  appendLog(
+    `SPAWN role=${role} model=${provider}/${modelId}:${thinking} cwd=${cwd} lsp=${enableLsp ? 'on' : 'off'} jail=${jail ? 'on' : 'off'} noCargo=${noCargo ? 'on' : 'off'} allow=[${allowWrite || '*'}]`
+  );
 
   const child = spawn(OMP_EXE, ompArgs, {
     cwd,
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    env: { ...process.env, PI_NO_TITLE: '1' },
+    env: guardEnv,
   });
 
   const state = {
     name,
+    role,
     pid: process.pid,
     ompPid: child.pid,
     provider,
@@ -353,7 +480,13 @@ async function runDaemon(configPath) {
     thinking,
     cwd,
     worktree: worktree || null,
-    status: 'starting', // starting | idle | running | exited
+    allowWrite: allowWrite || null,
+    forbidWrite: forbidWrite || null,
+    jail: Boolean(jail),
+    readOnly: Boolean(readOnly),
+    readWarn: readWarn ?? 10,
+    readBlock: readBlock ?? 16,
+    status: 'starting',
     ready: false,
     turns: 0,
     activeTool: null,
@@ -366,6 +499,14 @@ async function runDaemon(configPath) {
     lastError: null,
     lastAssistantText: '',
     lastStopReason: null,
+    telemetry: {
+      readsSinceWrite: 0,
+      totalReads: 0,
+      writesCount: 0,
+      boundaryBlocks: 0,
+      lastWriteAt: null,
+      lastBlockReason: null,
+    },
     usage: { input: 0, output: 0, cacheRead: 0, reasoningTokens: 0, cost: 0 },
     exitCode: null,
   };
@@ -412,7 +553,6 @@ async function runDaemon(configPath) {
         state.ready = true;
         if (state.status === 'starting') state.status = 'idle';
         appendLog('READY omp rpc ready');
-        // Refresh session metadata right away
         sendRpc({ type: 'get_state' }, 10000)
           .then((res) => {
             if (res?.data?.sessionId) state.sessionId = res.data.sessionId;
@@ -443,7 +583,7 @@ async function runDaemon(configPath) {
         state.lastError = null;
         appendLog(`TURN_START #${state.turns + 1}`);
       } else if (obj.type === 'tool_execution_start') {
-        const tName = obj.toolName || obj.name || 'tool';
+        const tName = String(obj.toolName || obj.name || 'tool').toLowerCase();
         let argHint = '';
         if (obj.args && typeof obj.args === 'object') {
           argHint = obj.args.path || obj.args.command || obj.args.pattern || obj.args.query || '';
@@ -451,9 +591,28 @@ async function runDaemon(configPath) {
           argHint = argHint.replace(/\s+/g, ' ').slice(0, 120);
         }
         state.activeTool = argHint ? `${tName}: ${argHint}` : tName;
+        if (READ_TOOL_NAMES.has(tName)) {
+          state.telemetry.totalReads += 1;
+          state.telemetry.readsSinceWrite += 1;
+        }
         appendLog(`TOOL_START ${state.activeTool}`);
       } else if (obj.type === 'tool_execution_end') {
-        const tName = obj.toolName || obj.name || 'tool';
+        const tName = String(obj.toolName || obj.name || 'tool').toLowerCase();
+        const resultText =
+          typeof obj.result === 'string'
+            ? obj.result
+            : Array.isArray(obj.result?.content)
+              ? obj.result.content.map((c) => c.text || '').join(' ')
+              : JSON.stringify(obj.result || '');
+        if (resultText.includes('[worker-guard:')) {
+          state.telemetry.boundaryBlocks += 1;
+          state.telemetry.lastBlockReason = resultText.slice(0, 220);
+          appendLog(`GUARD_BLOCK ${tName}: ${state.telemetry.lastBlockReason}`);
+        } else if (WRITE_TOOL_NAMES.has(tName) && !obj.isError) {
+          state.telemetry.writesCount += 1;
+          state.telemetry.readsSinceWrite = 0;
+          state.telemetry.lastWriteAt = nowIso();
+        }
         appendLog(`TOOL_END ${tName}${obj.isError ? ' (ERROR)' : ''}`);
         state.activeTool = null;
       } else if (obj.type === 'message_end' && obj.message?.role === 'assistant') {
@@ -484,7 +643,7 @@ async function runDaemon(configPath) {
           : '?';
         state.turnStartedAt = null;
         appendLog(
-          `TURN_END #${state.turns} (${dur}s, in=${state.usage.input} out=${state.usage.output} reason=${state.usage.reasoningTokens} stop=${state.lastStopReason || 'ok'})`
+          `TURN_END #${state.turns} (${dur}s, writes=${state.telemetry.writesCount} reads=${state.telemetry.totalReads} blocks=${state.telemetry.boundaryBlocks} in=${state.usage.input} out=${state.usage.output} reason=${state.usage.reasoningTokens} stop=${state.lastStopReason || 'ok'})`
         );
       } else if (obj.type === 'error') {
         state.lastError = obj.error || obj.message || JSON.stringify(obj);
@@ -514,6 +673,7 @@ async function runDaemon(configPath) {
   function persistMeta() {
     const meta = {
       name,
+      role,
       pid: process.pid,
       ompPid: child.pid,
       port: serverPort,
@@ -523,6 +683,8 @@ async function runDaemon(configPath) {
       thinking: state.thinking,
       cwd,
       worktree: worktree || null,
+      allowWrite: state.allowWrite,
+      forbidWrite: state.forbidWrite,
       sessionId: state.sessionId,
       sessionFile: state.sessionFile,
       startedAt: state.startedAt,
@@ -540,7 +702,7 @@ async function runDaemon(configPath) {
       req.on('end', () => {
         try {
           resolve(data ? JSON.parse(data) : {});
-        } catch (e) {
+        } catch {
           reject(new Error('Invalid JSON body'));
         }
       });
@@ -660,8 +822,16 @@ async function cmdSpawn(positional, flags) {
     throw new Error(`Worker "${name}" is already running. Use "omp-swarm send/steer/stop ${name}".`);
   }
 
+  const role = String(flags.role || 'builder').toLowerCase();
+  const preset = ROLE_PRESETS[role];
+  if (!preset) {
+    throw new Error(`Unknown role "${role}". Valid roles: ${Object.keys(ROLE_PRESETS).join(', ')}`);
+  }
+
   const spec = resolveModelSpec(flags.model || 'ds');
-  const thinking = flags.thinking || spec.defaultThinking;
+  const roleDefaultThinking = preset.defaultThinkingByProvider?.[spec.provider] || spec.defaultThinking;
+  const thinking = flags.thinking || roleDefaultThinking;
+  enforceThinkingPolicy(spec.provider, thinking, flags);
 
   // Enforce hard provider concurrency quotas (DeepSeek <= 6, GLM <= 2)
   const providerCount = alive.filter((w) => w.provider === spec.provider).length;
@@ -704,11 +874,22 @@ async function cmdSpawn(positional, flags) {
   }
 
   const enableLsp = Boolean(flags.lsp && !flags['no-lsp']);
+  let tools = flags.tools || preset.tools;
+  if (enableLsp && tools && !tools.split(',').includes('lsp')) {
+    tools = `${tools},lsp`;
+  }
+
+  const jail = flags['no-jail'] ? false : flags.jail ? true : Boolean(preset.jail || worktree);
+  const noCargo = flags['allow-cargo'] ? false : flags['no-cargo'] ? true : !hasLocalCargo();
+  const readWarn = flags['read-warn'] !== undefined ? Number(flags['read-warn']) : preset.readWarn;
+  const readBlock = flags['read-block'] !== undefined ? Number(flags['read-block']) : preset.readBlock;
+
   const cfgPath = path.join(WORKERS_DIR, `.spawn-${name}-${Date.now()}.tmp.json`);
   fs.writeFileSync(
     cfgPath,
     JSON.stringify({
       name,
+      role,
       provider: spec.provider,
       modelId: spec.modelId,
       thinking,
@@ -718,7 +899,15 @@ async function cmdSpawn(positional, flags) {
       resume: flags.resume || null,
       sessionId: flags['session-id'] || crypto.randomUUID(),
       appendSystemPrompt,
-      tools: flags.tools || null,
+      tools,
+      allowWrite: flags['allow-write'] || '',
+      forbidWrite: flags['forbid-write'] || '',
+      jail,
+      readOnly: preset.readOnly,
+      noCargo,
+      readWarn,
+      readBlock,
+      useGuard: !flags['no-guard'],
     })
   );
 
@@ -730,7 +919,6 @@ async function cmdSpawn(positional, flags) {
   });
   daemon.unref();
 
-  // Wait for meta file + ready state
   const metaFile = workerMetaPath(name);
   let meta = null;
   for (let i = 0; i < 60; i++) {
@@ -765,7 +953,10 @@ async function cmdSpawn(positional, flags) {
     console.log(JSON.stringify({ ok: true, worker: finalState, ram: getRamInfo() }, null, 2));
   } else {
     console.log(
-      `[omp-swarm] SPAWNED ${name} (${spec.provider}/${spec.modelId}:${thinking}) pid=${meta.pid} ompPid=${meta.ompPid} status=${finalState.status} cwd=${cwd}`
+      `[omp-swarm] SPAWNED ${name} [${role}] (${spec.provider}/${spec.modelId}:${thinking}) pid=${meta.pid} ompPid=${meta.ompPid} status=${finalState.status} cwd=${cwd}`
+    );
+    console.log(
+      `  guard: allow=[${flags['allow-write'] || '*'}] jail=${jail ? 'on' : 'off'} noCargo=${noCargo ? 'on' : 'off'} readLimit=${readWarn}/${readBlock}`
     );
     console.log(`  log: ${meta.logPath}`);
     if (finalState.sessionId) console.log(`  session: ${finalState.sessionId}`);
@@ -817,8 +1008,8 @@ async function cmdModel(positional, flags) {
   const meta = getWorkerMeta(name);
   const spec = resolveModelSpec(modelArg);
   const thinking = flags.thinking || spec.defaultThinking;
+  enforceThinkingPolicy(spec.provider, thinking, flags);
 
-  // Enforce quota if switching provider
   if (spec.provider !== meta.provider) {
     const { alive } = listWorkerRecords({ pruneDead: true });
     const count = alive.filter((w) => w.provider === spec.provider && w.name !== name).length;
@@ -852,7 +1043,17 @@ async function collectStatuses(filterName = null) {
     try {
       st = await httpJson(w.port, w.token, 'GET', '/state', null, 3000);
     } catch (e) {
-      st = { name: w.name, status: 'unreachable', lastError: e.message, provider: w.provider, modelId: w.modelId, thinking: w.thinking, cwd: w.cwd };
+      st = {
+        name: w.name,
+        role: w.role || 'builder',
+        status: 'unreachable',
+        lastError: e.message,
+        provider: w.provider,
+        modelId: w.modelId,
+        thinking: w.thinking,
+        cwd: w.cwd,
+        telemetry: { readsSinceWrite: 0, totalReads: 0, writesCount: 0, boundaryBlocks: 0 },
+      };
     }
     const ramMb = (ramMap.get(w.pid) || 0) + (ramMap.get(w.ompPid) || 0);
     workers.push({ ...st, ramMb, logPath: w.logPath });
@@ -862,6 +1063,7 @@ async function collectStatuses(filterName = null) {
   return {
     timestamp: nowIso(),
     ram: getRamInfo(),
+    hasLocalCargo: hasLocalCargo(),
     quotas: {
       ds: { active: dsCount, max: PROVIDER_QUOTAS.openkodo },
       glm: { active: glmCount, max: PROVIDER_QUOTAS['zai-coding-cn'] },
@@ -871,37 +1073,76 @@ async function collectStatuses(filterName = null) {
   };
 }
 
+function diagnoseWorker(w, stallSec = 90) {
+  const t = w.telemetry || { readsSinceWrite: 0, totalReads: 0, writesCount: 0, boundaryBlocks: 0 };
+  const idleSec = w.lastActivityAt ? Math.round((Date.now() - Date.parse(w.lastActivityAt)) / 1000) : 0;
+  const turnSec = w.turnStartedAt ? Math.round((Date.now() - Date.parse(w.turnStartedAt)) / 1000) : 0;
+  const flags = [];
+  let steerHint = null;
+
+  if (w.status === 'exited' || w.status === 'unreachable') {
+    flags.push(`ALERT:${w.status.toUpperCase()}`);
+  } else if (w.status === 'running') {
+    if (idleSec >= stallSec) {
+      flags.push(`ALERT:STALLED(${idleSec}s)`);
+      steerHint = `omp-swarm steer ${w.name} "Status check: stop looping, write your assigned files now and run verification."`;
+    }
+    if (!w.readOnly && w.readBlock > 0 && t.readsSinceWrite >= w.readBlock) {
+      flags.push(`ALERT:READ_BLOCKED(${t.readsSinceWrite}r/${t.writesCount}w)`);
+      steerHint = `omp-swarm steer ${w.name} "Stop read-only browsing immediately. Trust the frozen contract in your brief and write your owned files now."`;
+    } else if (!w.readOnly && w.readWarn > 0 && t.readsSinceWrite >= w.readWarn) {
+      flags.push(`WARN:READ_LOOP(${t.readsSinceWrite}r/${t.writesCount}w)`);
+      steerHint = `omp-swarm steer ${w.name} "You have read ${t.readsSinceWrite} times without writing. Stop exploring and start writing code now."`;
+    } else if (!w.readOnly && t.writesCount === 0 && turnSec >= 75) {
+      flags.push(`WARN:NO_WRITE_YET(${turnSec}s)`);
+      steerHint = `omp-swarm steer ${w.name} "75s elapsed with 0 file edits. Start writing your assigned files immediately and validate with checks."`;
+    }
+  }
+  if (t.boundaryBlocks > 0) {
+    flags.push(`ALERT:GUARD_BLOCKED(x${t.boundaryBlocks})`);
+    if (!steerHint && w.status === 'running') {
+      steerHint = `omp-swarm steer ${w.name} "Stay strictly inside your allowed write lane (${w.allowWrite || 'worktree'}) and do not inspect sibling directories."`;
+    }
+  }
+  if (!flags.length) {
+    flags.push(w.status === 'running' ? (t.writesCount > 0 ? 'OK:WRITING' : 'OK:RUNNING') : 'OK:IDLE');
+  }
+  return { idleSec, turnSec, flags, steerHint };
+}
+
 function renderStatusText(snap) {
   const lines = [];
   lines.push(
-    `RAM: ${snap.ram.freeGb} GB free / ${snap.ram.totalGb} GB total (safe extra slots ~${snap.ram.safeExtraSlots}) | Quotas: DS ${snap.quotas.ds.active}/${snap.quotas.ds.max}, GLM ${snap.quotas.glm.active}/${snap.quotas.glm.max}`
+    `RAM: ${snap.ram.freeGb} GB free / ${snap.ram.totalGb} GB total (safe extra slots ~${snap.ram.safeExtraSlots}) | Quotas: DS ${snap.quotas.ds.active}/${snap.quotas.ds.max}, GLM ${snap.quotas.glm.active}/${snap.quotas.glm.max} | LocalCargo: ${snap.hasLocalCargo ? 'yes' : 'no'}`
   );
   if (!snap.workers.length) {
     lines.push('No active workers.');
     return lines.join('\n');
   }
-  lines.push(
-    'NAME             STATE     MODEL          THINK  RAM    TURNS  ACTIVITY'
-  );
-  lines.push('-'.repeat(92));
+  lines.push('NAME             ROLE     STATE     MODEL:THINK     RAM   R/W     BLK  ACTIVITY');
+  lines.push('-'.repeat(102));
   for (const w of snap.workers) {
-    const mShort = w.provider === 'openkodo' ? 'ds-v4.1-flash' : w.provider === 'zai-coding-cn' ? 'glm-5.4' : w.modelId;
+    const mShort = `${w.provider === 'openkodo' ? 'ds' : w.provider === 'zai-coding-cn' ? 'glm' : w.modelId}:${w.thinking || '?'}`;
+    const t = w.telemetry || { readsSinceWrite: 0, writesCount: 0, boundaryBlocks: 0 };
+    const rw = `${t.readsSinceWrite}r/${t.writesCount}w`;
     const act =
       w.status === 'running'
         ? w.activeTool || `thinking (${w.lastEventType})`
         : w.lastError
-          ? `ERR: ${String(w.lastError).slice(0, 40)}`
+          ? `ERR: ${String(w.lastError).slice(0, 38)}`
           : w.lastStopReason || 'idle';
-    const row = [
-      String(w.name).padEnd(16).slice(0, 16),
-      String(w.status).padEnd(9).slice(0, 9),
-      String(mShort).padEnd(14).slice(0, 14),
-      String(w.thinking || '?').padEnd(6).slice(0, 6),
-      `${w.ramMb || '?'}M`.padEnd(6),
-      String(w.turns ?? 0).padEnd(6),
-      String(act).slice(0, 42),
-    ].join(' ');
-    lines.push(row);
+    lines.push(
+      [
+        String(w.name).padEnd(16).slice(0, 16),
+        String(w.role || 'builder').padEnd(8).slice(0, 8),
+        String(w.status).padEnd(9).slice(0, 9),
+        mShort.padEnd(15).slice(0, 15),
+        `${w.ramMb || '?'}M`.padEnd(5),
+        rw.padEnd(7).slice(0, 7),
+        String(t.boundaryBlocks || 0).padEnd(4),
+        String(act).slice(0, 36),
+      ].join(' ')
+    );
   }
   return lines.join('\n');
 }
@@ -916,6 +1157,57 @@ async function cmdStatus(positional, flags) {
       console.log('\nRecent log:');
       for (const l of snap.workers[0].recentLogs.slice(-12)) console.log('  ' + l);
     }
+  }
+}
+
+async function cmdPatrol(flags) {
+  const stallSec = Number(flags['stall-sec'] || 90);
+  const snap = await collectStatuses();
+  const report = snap.workers.map((w) => {
+    const diag = diagnoseWorker(w, stallSec);
+    return {
+      name: w.name,
+      role: w.role || 'builder',
+      status: w.status,
+      model: `${w.provider === 'openkodo' ? 'ds' : w.provider === 'zai-coding-cn' ? 'glm' : w.modelId}:${w.thinking}`,
+      ramMb: w.ramMb,
+      telemetry: w.telemetry,
+      ...diag,
+    };
+  });
+
+  if (flags.json) {
+    console.log(JSON.stringify({ timestamp: snap.timestamp, ram: snap.ram, quotas: snap.quotas, report }, null, 2));
+    return;
+  }
+
+  console.log(
+    `[omp-swarm patrol ${hhmmss()}] RAM ${snap.ram.freeGb}/${snap.ram.totalGb} GB free | DS ${snap.quotas.ds.active}/${snap.quotas.ds.max} | GLM ${snap.quotas.glm.active}/${snap.quotas.glm.max}`
+  );
+  if (!report.length) {
+    console.log('No active workers.');
+    return;
+  }
+  console.log('NAME             ROLE     MODEL:THINK   R/W     TURN  DIAGNOSIS');
+  console.log('-'.repeat(92));
+  const hints = [];
+  for (const r of report) {
+    const rw = `${r.telemetry?.readsSinceWrite ?? 0}r/${r.telemetry?.writesCount ?? 0}w`;
+    console.log(
+      [
+        r.name.padEnd(16).slice(0, 16),
+        r.role.padEnd(8).slice(0, 8),
+        r.model.padEnd(13).slice(0, 13),
+        rw.padEnd(7).slice(0, 7),
+        `${r.turnSec}s`.padEnd(5),
+        r.flags.join(' | '),
+      ].join(' ')
+    );
+    if (r.steerHint) hints.push(r.steerHint);
+  }
+  if (hints.length) {
+    console.log('\nRecommended Steer Actions:');
+    for (const h of hints) console.log('  ' + h);
   }
 }
 
@@ -947,7 +1239,10 @@ async function cmdWait(positional, flags) {
         console.log(JSON.stringify({ ok: true, results }, null, 2));
       } else {
         for (const r of results) {
-          console.log(`=== WORKER ${r.name} [${r.status}] turns=${r.turns ?? 0} in=${r.usage?.input ?? 0} out=${r.usage?.output ?? 0} reason=${r.usage?.reasoningTokens ?? 0} ===`);
+          const t = r.telemetry || {};
+          console.log(
+            `=== WORKER ${r.name} [${r.role || 'builder'}:${r.status}] turns=${r.turns ?? 0} writes=${t.writesCount ?? 0} reads=${t.totalReads ?? 0} blocks=${t.boundaryBlocks ?? 0} in=${r.usage?.input ?? 0} out=${r.usage?.output ?? 0} reason=${r.usage?.reasoningTokens ?? 0} ===`
+          );
           if (r.lastError) console.log(`ERROR: ${r.lastError}`);
           if (r.lastAssistantText) console.log(r.lastAssistantText.slice(-3000));
         }
@@ -989,7 +1284,7 @@ async function cmdWatch(flags) {
   while (true) {
     const snap = await collectStatuses();
     process.stdout.write('\x1b[2J\x1b[H');
-    console.log(`omp-swarm live monitor (${hhmmss()}) — Ctrl+C to exit\n`);
+    console.log(`omp-swarm v2 live monitor (${hhmmss()}) — Ctrl+C to exit\n`);
     console.log(renderStatusText(snap));
     await sleep(intervalMs);
   }
@@ -1032,20 +1327,25 @@ function cmdPrune() {
 }
 
 function printHelp() {
-  console.log(`omp-swarm — Persistent, steerable, RAM-aware multi-worker controller for omp (--mode rpc)
+  console.log(`omp-swarm v2 — Persistent, steerable, guardrail-enforced multi-worker controller for omp (--mode rpc)
 
 USAGE
-  omp-swarm spawn <name> [--model ds|glm] [--thinking low|high|max] [--cwd <dir>]
-                         [--worktree <repo> --branch <branch> [--base <ref>]]
-                         [--resume <sessionId>] [--lsp] [--prompt <text> | --prompt-file <file>]
-                         [--agent-prompt <file>] [--min-free-mb 900] [--json]
+  omp-swarm spawn <name> [--role builder|scout|reviewer|game-reverse]
+                         [--model ds|glm] [--thinking low|high|max]
+                         [--cwd <dir> | --worktree <repo> --branch <branch> [--base <ref>]]
+                         [--allow-write "src/a/**,tests/a.rs"] [--forbid-write "Cargo.toml"]
+                         [--read-warn 10] [--read-block 16] [--no-jail] [--no-guard]
+                         [--no-cargo | --allow-cargo] [--lsp] [--resume <sessionId>]
+                         [--prompt <text> | --prompt-file <file>] [--agent-prompt <file>]
+                         [--min-free-mb 900] [--json]
+  omp-swarm patrol [--stall-sec 90] [--json]               (triage READ_LOOP / STALLED / GUARD_BLOCKED)
   omp-swarm send <name> <prompt> | --file <path>
   omp-swarm steer <name> <instruction> | --file <path>     (real-time mid-turn steering)
   omp-swarm followup <name> <instruction> | --file <path>  (queue after current turn)
   omp-swarm abort <name>                                   (interrupt turn, keep session)
-  omp-swarm model <name> ds|glm [--thinking low|high|max]  (hot-switch model mid-session)
-  omp-swarm status [name] [--json]                         (RAM, 6/2 quotas, live states)
-  omp-swarm wait [name...] [--timeout 600] [--json]        (block until idle, print reply)
+  omp-swarm model <name> ds|glm [--thinking high|max]      (hot-switch model mid-session; GLM low blocked)
+  omp-swarm status [name] [--json]                         (RAM, 6/2 quotas, R/W & block telemetry)
+  omp-swarm wait [name...] [--timeout 600] [--json]        (block until idle, print summary)
   omp-swarm logs <name> [-n 40] [--raw] [--follow]
   omp-swarm watch [--interval 2]                           (live terminal dashboard)
   omp-swarm stop <name... | --all> [--remove-worktree] [--delete-branch]
@@ -1067,6 +1367,9 @@ async function main() {
   switch (cmd) {
     case 'spawn':
       await cmdSpawn(positional, flags);
+      break;
+    case 'patrol':
+      await cmdPatrol(flags);
       break;
     case 'send':
       await cmdSendLike('/prompt', positional, flags);

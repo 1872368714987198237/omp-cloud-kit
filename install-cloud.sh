@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-shot Linux/Cloud bootstrap for Antigravity + OMP Swarm
+# One-shot Linux/Cloud bootstrap for Antigravity + OMP Swarm v2
 # Usage:
 #   OPENKODO_API_KEY="..." ZAI_CODING_API_KEY="..." bash install-cloud.sh
 
@@ -16,9 +16,10 @@ fi
 OMP_BIN="$(command -v omp)"
 echo "omp: $OMP_BIN ($("$OMP_BIN" --version))"
 
-echo "=== 2. Install omp-swarm CLI ==="
+echo "=== 2. Install omp-swarm v2 + worker-guard extension ==="
 mkdir -p "$HOME/.omp/swarm" "$HOME/.local/bin" "$HOME/.omp/agent/skills" "$HOME/.omp/agent/agents"
 cp "$SCRIPT_DIR/swarm/omp-swarm.mjs" "$HOME/.omp/swarm/omp-swarm.mjs"
+cp "$SCRIPT_DIR/swarm/worker-guard.mjs" "$HOME/.omp/swarm/worker-guard.mjs"
 chmod +x "$HOME/.omp/swarm/omp-swarm.mjs"
 cat > "$HOME/.local/bin/omp-swarm" <<'EOF'
 #!/usr/bin/env bash
@@ -27,14 +28,28 @@ exec node "$HOME/.omp/swarm/omp-swarm.mjs" "$@"
 EOF
 chmod +x "$HOME/.local/bin/omp-swarm"
 
-echo "=== 3. Install skills (cloud mode: rust-backend-cloud + React/TS) ==="
-for s in react-best-practices composition-patterns web-design-guidelines react-ts-webui rust-backend-cloud; do
-  rm -rf "$HOME/.omp/agent/skills/$s"
-  cp -r "$SCRIPT_DIR/skills/$s" "$HOME/.omp/agent/skills/$s"
+echo "=== 3. Install Rust-first universal skill matrix ==="
+rm -rf "$HOME/.omp/agent/skills/rust-backend-cloud" "$HOME/.omp/agent/skills/rust-backend-no-cargo"
+for s in \
+  rust-skills \
+  rust-mastery-meta \
+  go-2api-engineering \
+  vanilla-admin-console \
+  react-ts-webui \
+  react-best-practices \
+  composition-patterns \
+  web-design-guidelines \
+  python-ts-automation \
+  game-dev-h5-modding; do
+  if [ -d "$SCRIPT_DIR/skills/$s" ]; then
+    rm -rf "$HOME/.omp/agent/skills/$s"
+    cp -r "$SCRIPT_DIR/skills/$s" "$HOME/.omp/agent/skills/$s"
+  fi
 done
 
-echo "=== 4. Install specialist agent prompts ==="
+echo "=== 4. Install specialist agent prompts & worker APPEND_SYSTEM.md ==="
 cp "$SCRIPT_DIR/agents/"*.md "$HOME/.omp/agent/agents/"
+cp "$SCRIPT_DIR/APPEND_SYSTEM.md" "$HOME/.omp/agent/APPEND_SYSTEM.md"
 
 echo "=== 5. Install config.yml ==="
 cp "$SCRIPT_DIR/config.cloud.yml" "$HOME/.omp/agent/config.yml"
@@ -122,4 +137,4 @@ fi
 echo "=== 7. Verify ==="
 "$OMP_BIN" models
 "$HOME/.local/bin/omp-swarm" status
-echo "=== DONE: omp-cloud-kit installed ==="
+echo "=== DONE: omp-cloud-kit v2 installed ==="
